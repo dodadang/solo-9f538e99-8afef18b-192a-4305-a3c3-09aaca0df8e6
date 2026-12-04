@@ -11,6 +11,12 @@
 * 单出口同一时刻只发一帧；每个队列内部严格按到达顺序（FIFO）发送；
 * 多个队列同时可发时按 802.1Q 严格优先级，队列号大者优先；
 * 控制帧必须在各自截止时刻前发完，普通帧可任意延后。
+
+多候选演练采用**共享前缀 + 快照分叉**（见 :func:`run_shared_prefix` 与
+:func:`resume_simulation`）：所有候选与沿用旧表的基线在最早候选时刻之前
+共用同一段不受切换影响的发帧过程，该段只演练一次、发送明细只留存一份；
+到达首个分歧点（一帧按旧表本可发完但会跨过切换点、旧表截断后队头在切换
+前无窗口可发、或时间推进到切换点）后再为基线和各候选分叉独立续演。
 """
 
 from __future__ import annotations
@@ -137,24 +143,35 @@ def fitting_start(
     queue: int,
     t_ns: int,
     tx_ns: int,
+    stats: Optional["SimStats"] = None,
 ) -> Optional[int]:
     """考虑换表后，该队列最早可完整发完一帧的起点。
 
     switch_ns 为 None 表示永不换表（沿用旧表基线）；新表锚定在生效时刻。
+    每次 next_fit_start 窗口适配计入 stats.fit_calls（旧表截断后还要查
+    新表时记两次）。
     """
     if switch_ns is None:
-        return next_fit_start(old, old_anchor_ns, queue, t_ns, tx_ns)
+        s = next_fit_start(old, old_anchor_ns, queue, t_ns, tx_ns)
+        if stats is not None:
+            stats.fit_calls += 1
+        return s
     if t_ns < switch_ns:
         s = next_fit_start(old, old_anchor_ns, queue, t_ns, tx_ns, limit_ns=switch_ns)
+        if stats is not None:
+            stats.fit_calls += 1
         if s is not None:
             return s
         t_ns = switch_ns
     assert new is not None
-    return next_fit_start(new, switch_ns, queue, t_ns, tx_ns)
+    s = next_fit_start(new, switch_ns, queue, t_ns, tx_ns)
+    if stats is not None:
+        stats.fit_calls += 1
+    return s
 
 
 # ---------------------------------------------------------------------------
-# 仿真
+# 仿真数据结构
 # ---------------------------------------------------------------------------
 
 
@@ -162,7 +179,7 @@ def fitting_start(
 class SimFrame:
     frame_id: str
     queue: int
-    seq: int  # 输入顺序，同刻到达时打破平局
+    seq: int  # 输入顺序，同刻到达打破平局
     arrival_ns: int
     tx_ns: int
     is_control: bool
@@ -195,29 +212,87 @@ class SimResult:
     last_tx_end_ns: Optional[int] = None
 
 
+@dataclass
+class SimStats:
+    """演练过程的工作量计数器（用于优化前后实测对比）。"""
+
+    fit_calls: int = 0          # next_fit_start 窗口适配调用次数（核心调度判定次数）
+    prefix_recheck_calls: int = 0  # 共享前缀中为识别跨切换点帧额外做的旧表复判次数
+    tx_events: int = 0          # 实际安排发送的事件数
+    forks: int = 0              # 从分叉快照续演的次数（基线 + 各候选）
+
+
+@dataclass
+class SimSnapshot:
+    """某一仿真时刻的可分叉状态：帧对象不可变，各分叉只复制队列容器。"""
+
+    arrivals: tuple[SimFrame, ...]
+    ai: int
+    queues: dict[int, deque[SimFrame]]
+    now: int
+    remaining: int
+
+    def fork(self) -> "SimSnapshot":
+        return SimSnapshot(
+            arrivals=self.arrivals,
+            ai=self.ai,
+            queues={q: deque(dq) for q, dq in self.queues.items()},
+            now=self.now,
+            remaining=self.remaining,
+        )
+
+
+@dataclass
+class SuffixResult:
+    """从某个快照续演到结束（或队头停发）的结果。"""
+
+    terminal: str  # "drained" | "unschedulable"
+    sent: list[SentInterval]
+    blocked: Optional[tuple[int, SimFrame]]
+    snapshot: SimSnapshot  # 续演结束时的状态
+
+
+@dataclass
+class PrefixResult:
+    """共享前缀演练结果：分叉点快照 + 全部分叉共用的发送明细（只存一份）。"""
+
+    diverged: bool
+    reason: Optional[str]  # reach_horizon | head_straddles_horizon | truncated_no_fit | None
+    snapshot: SimSnapshot
+    shared_sent: list[SentInterval]
+
+
 def tx_time_ns(wire_bytes: int, link_rate_bps: int) -> int:
     """按线上总字节数计算占线时间（向上取整到 ns）。"""
     bits = wire_bytes * 8
     return (bits * NS_PER_SEC + link_rate_bps - 1) // link_rate_bps
 
 
-def simulate(
-    frames: list[SimFrame],
+# ---------------------------------------------------------------------------
+# 仿真引擎
+# ---------------------------------------------------------------------------
+
+
+def _run_engine(
+    snap: SimSnapshot,
     old: GclSpec,
     old_anchor_ns: int,
-    new: Optional[GclSpec] = None,
-    switch_ns: Optional[int] = None,
-) -> SimResult:
-    """事件驱动仿真单出口发送过程，返回发送区间与冲突。"""
-    arrivals = sorted(frames, key=lambda f: (f.arrival_ns, f.seq))
-    queues: dict[int, deque[SimFrame]] = {}
-    sent: list[SentInterval] = []
-    conflicts: list[Conflict] = []
+    new: Optional[GclSpec],
+    switch_ns: Optional[int],
+    stats: SimStats,
+) -> SuffixResult:
+    """从快照出发的事件驱动仿真，返回续演结果。
 
+    switch_ns 为 None 表示沿用旧表（基线）；否则旧表窗口在 switch_ns 处
+    截断，之后由新表决定。
+    """
+    arrivals = snap.arrivals
     n = len(arrivals)
-    ai = 0
-    remaining = n
-    now = arrivals[0].arrival_ns if arrivals else 0
+    ai = snap.ai
+    queues = snap.queues
+    now = snap.now
+    remaining = snap.remaining
+    sent: list[SentInterval] = []
 
     max_steps = 1_000_000 + 16 * n
     steps = 0
@@ -243,7 +318,7 @@ def simulate(
         starts: dict[int, int] = {}
         blocked: Optional[tuple[int, SimFrame]] = None
         for q, f in heads:
-            s = fitting_start(old, old_anchor_ns, new, switch_ns, q, now, f.tx_ns)
+            s = fitting_start(old, old_anchor_ns, new, switch_ns, q, now, f.tx_ns, stats)
             if s is None:
                 blocked = (q, f)
                 break
@@ -252,16 +327,12 @@ def simulate(
                 best_q = q  # 严格优先级：队列号大者优先
 
         if blocked is not None:
-            q, f = blocked
-            conflicts.append(
-                Conflict(
-                    "unschedulable",
-                    f.frame_id,
-                    f"帧 {f.frame_id}（队列 {q}）在门控表下找不到能完整容纳 "
-                    f"{f.tx_ns}ns 占线的连续开门窗口，该队列被队头阻塞",
-                )
+            return SuffixResult(
+                terminal="unschedulable",
+                sent=sent,
+                blocked=blocked,
+                snapshot=SimSnapshot(arrivals, ai, queues, now, remaining),
             )
-            break
 
         if best_q is not None:
             f = queues[best_q].popleft()
@@ -270,6 +341,7 @@ def simulate(
             sent.append(SentInterval(f.frame_id, best_q, start, end, table))
             now = end
             remaining -= 1
+            stats.tx_events += 1
             continue
 
         # 当前无人能发：推进到最近的事件（某队列下次可发 / 下一帧到达）
@@ -278,12 +350,38 @@ def simulate(
             nxt = min(nxt, arrivals[ai].arrival_ns)
         now = nxt
 
-    if remaining > 0:  # 因队头阻塞提前结束
+    return SuffixResult(
+        terminal="drained",
+        sent=sent,
+        blocked=None,
+        snapshot=SimSnapshot(arrivals, ai, queues, now, remaining),
+    )
+
+
+def _unschedulable_conflict(q: int, f: SimFrame) -> Conflict:
+    return Conflict(
+        "unschedulable",
+        f.frame_id,
+        f"帧 {f.frame_id}（队列 {q}）在门控表下找不到能完整容纳 "
+        f"{f.tx_ns}ns 占线的连续开门窗口，该队列被队头阻塞",
+    )
+
+
+def _finalize(
+    frames: list[SimFrame],
+    sent: list[SentInterval],
+    blocked: Optional[tuple[int, SimFrame]],
+) -> SimResult:
+    """按历史 simulate 的同一顺序汇总冲突与统计，保证回包逐字段一致。"""
+    conflicts: list[Conflict] = []
+    if blocked is not None:
+        q, f = blocked
+        conflicts.append(_unschedulable_conflict(q, f))
         sent_ids = {s.frame_id for s in sent}
-        for f in frames:
-            if f.frame_id not in sent_ids:
+        for fr in frames:
+            if fr.frame_id not in sent_ids:
                 conflicts.append(
-                    Conflict("not_scheduled", f.frame_id, f"帧 {f.frame_id} 未能安排发送")
+                    Conflict("not_scheduled", fr.frame_id, f"帧 {fr.frame_id} 未能安排发送")
                 )
 
     by_id = {f.frame_id: f for f in frames}
@@ -308,3 +406,176 @@ def simulate(
         first_tx_start_ns=sent[0].start_ns if sent else None,
         last_tx_end_ns=sent[-1].end_ns if sent else None,
     )
+
+
+def simulate(
+    frames: list[SimFrame],
+    old: GclSpec,
+    old_anchor_ns: int,
+    new: Optional[GclSpec] = None,
+    switch_ns: Optional[int] = None,
+    stats: Optional[SimStats] = None,
+) -> SimResult:
+    """事件驱动仿真单出口发送过程，返回发送区间与冲突（单次独立演练）。"""
+    if stats is None:
+        stats = SimStats()
+    arrivals = tuple(sorted(frames, key=lambda f: (f.arrival_ns, f.seq)))
+    now = arrivals[0].arrival_ns if arrivals else 0
+    snap = SimSnapshot(arrivals, 0, {}, now, len(arrivals))
+    suffix = _run_engine(snap, old, old_anchor_ns, new, switch_ns, stats)
+    return _finalize(frames, suffix.sent, suffix.blocked)
+
+
+# ---------------------------------------------------------------------------
+# 共享前缀 + 快照分叉
+# ---------------------------------------------------------------------------
+
+
+def run_shared_prefix(
+    frames: list[SimFrame],
+    old: GclSpec,
+    old_anchor_ns: int,
+    horizon_ns: int,
+    stats: SimStats,
+) -> PrefixResult:
+    """演练所有方案共用的发帧前段（最早候选时刻 horizon_ns 之前）。
+
+    本段内不存在换表，旧表窗口在 horizon_ns 处截断。每个决策点只做一次
+    截断旧表适配；当且仅当出现以下分歧点之一时停下并产出快照，交由各
+    方案按自己的新旧表续演：
+
+    * ``reach_horizon``：时间推进到切换点，各候选此刻起按自己的表续演；
+    * ``head_straddles_horizon``：某队头按未截断旧表本可立刻发完，但其
+      发送区间会跨过 horizon_ns —— 基线会发、候选必须在切换点重判队头；
+    * ``truncated_no_fit``：截断旧表下某队头在切换前找不到能发完的窗口，
+      基线是否停发、候选能否借新表发出，都必须各自重判。
+
+    不跨过 horizon_ns 的帧，截断前后适配结果完全相同，因此共享段内的
+    每个动作与各方案独立演练的对应动作逐帧一致。
+    """
+    arrivals = tuple(sorted(frames, key=lambda f: (f.arrival_ns, f.seq)))
+    n = len(arrivals)
+    queues: dict[int, deque[SimFrame]] = {}
+    shared_sent: list[SentInterval] = []
+    ai = 0
+    remaining = n
+    now = arrivals[0].arrival_ns if arrivals else 0
+
+    max_steps = 1_000_000 + 16 * n
+    steps = 0
+
+    def _fork(reason: str) -> PrefixResult:
+        return PrefixResult(
+            diverged=True,
+            reason=reason,
+            snapshot=SimSnapshot(arrivals, ai, queues, now, remaining),
+            shared_sent=shared_sent,
+        )
+
+    while remaining > 0:
+        steps += 1
+        if steps > max_steps:
+            raise RuntimeError("仿真未收敛（步数超限），请检查门控表与帧记录")
+
+        while ai < n and arrivals[ai].arrival_ns <= now:
+            f = arrivals[ai]
+            ai += 1
+            queues.setdefault(f.queue, deque()).append(f)
+
+        # 到达切换点：此后各方案门控表不同，必须分叉
+        if now >= horizon_ns:
+            return _fork("reach_horizon")
+
+        heads = [(q, dq[0]) for q, dq in queues.items() if dq]
+        if not heads:
+            if ai < n:
+                nxt_arrival = arrivals[ai].arrival_ns
+                if nxt_arrival >= horizon_ns:
+                    now = horizon_ns  # 下个事件已是切换点之后
+                    return _fork("reach_horizon")
+                now = nxt_arrival
+                continue
+            break  # 帧已全部发完，无分歧
+
+        best_q: Optional[int] = None
+        starts: dict[int, int] = {}
+        for q, f in heads:
+            # 只有"本可跨过切换点"的帧才可能与基线动作不一致；其余情形
+            # 截断前后看到的开窗完全相同，无需重复演练。先于截断适配判断：
+            # 跨界帧在截断表下必返回 None，会被误判成 truncated_no_fit。
+            if now + f.tx_ns > horizon_ns:
+                s_untruncated = next_fit_start(old, old_anchor_ns, q, now, f.tx_ns)
+                stats.prefix_recheck_calls += 1
+                if s_untruncated == now:
+                    # 基线此刻就发（区间跨过切换点）；候选不能跨切换点，
+                    # 必须在切换点重判各个队头。
+                    return _fork("head_straddles_horizon")
+
+            # 共享段：旧表窗口在 horizon_ns 处截断，每队头只适配一次
+            s = next_fit_start(old, old_anchor_ns, q, now, f.tx_ns, limit_ns=horizon_ns)
+            stats.fit_calls += 1
+            if s is None:
+                # 截断旧表下切换前发不完、且基线此刻也不会立即发它：
+                # 基线（不截断）与各候选（各自换表）结论可能不同，重判队头。
+                return _fork("truncated_no_fit")
+            starts[q] = s
+            if s == now and (best_q is None or q > best_q):
+                best_q = q
+
+        if best_q is not None:
+            f = queues[best_q].popleft()
+            # 能走到这里说明 now+tx <= horizon_ns（截断适配返回 now 的前提），
+            # 该动作对基线与所有候选完全一致。
+            start, end = now, now + f.tx_ns
+            shared_sent.append(SentInterval(f.frame_id, best_q, start, end, "old"))
+            now = end
+            remaining -= 1
+            stats.tx_events += 1
+            continue
+
+        # 无人能立刻发：推进到最近事件。starts 中的起点均为 horizon 之前的
+        # 适配窗口（截断与不截断结论相同），推进动作各方案一致。
+        nxt = min(starts.values())
+        if ai < n:
+            nxt = min(nxt, arrivals[ai].arrival_ns)
+        if nxt >= horizon_ns:
+            now = horizon_ns
+            return _fork("reach_horizon")
+        now = nxt
+
+    # 全部帧在切换点之前发完：无分歧，快照即终态
+    return PrefixResult(
+        diverged=False,
+        reason=None,
+        snapshot=SimSnapshot(arrivals, ai, queues, now, remaining),
+        shared_sent=shared_sent,
+    )
+
+
+def resume_simulation(
+    snapshot: SimSnapshot,
+    old: GclSpec,
+    old_anchor_ns: int,
+    new: Optional[GclSpec],
+    switch_ns: Optional[int],
+    stats: SimStats,
+) -> SuffixResult:
+    """从共享前缀的分叉快照按本方案自己的新旧表续演。
+
+    switch_ns=None 为沿用旧表基线；否则旧表在 switch_ns 处截断、新表从
+    switch_ns 起循环。快照已是终态（帧全部发完）时直接返回，不计续演。
+    """
+    if snapshot.remaining == 0:
+        return SuffixResult(terminal="drained", sent=[], blocked=None, snapshot=snapshot)
+    stats.forks += 1
+    return _run_engine(snapshot, old, old_anchor_ns, new, switch_ns, stats)
+
+
+def assemble_result(
+    frames: list[SimFrame],
+    prefix: PrefixResult,
+    suffix: SuffixResult,
+) -> SimResult:
+    """合并共享前缀与某方案的续演段，产出与单次独立演练同构的 SimResult。"""
+    sent = prefix.shared_sent + suffix.sent
+    return _finalize(frames, sent, suffix.blocked)

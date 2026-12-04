@@ -1,6 +1,13 @@
-"""把请求模型转换为仿真输入，评估候选生效时刻并给出结论。"""
+"""把请求模型转换为仿真输入，评估候选生效时刻并给出结论。
+
+多候选演练采用"共享前缀 + 快照分叉"：所有候选与沿用旧表的基线共用
+最早候选时刻之前不受切换影响的发帧前段（只演练一次、发送明细只留存
+一份），到达分歧点后再按各方案自己的新旧表从同一快照分叉续演。
+"""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from .models import (
     BaselineOut,
@@ -13,10 +20,19 @@ from .models import (
 from .scheduler import (
     SimFrame,
     SimResult,
+    SimStats,
+    assemble_result,
     build_gcl,
-    simulate,
+    resume_simulation,
+    run_shared_prefix,
     tx_time_ns,
 )
+
+
+@dataclass
+class PlanBuild:
+    response: PlanResponse
+    stats: SimStats
 
 
 def _to_sim_result_out(r: SimResult) -> tuple[list[SentIntervalOut], list[ConflictOut]]:
@@ -30,7 +46,7 @@ def _to_sim_result_out(r: SimResult) -> tuple[list[SentIntervalOut], list[Confli
     return schedule, conflicts
 
 
-def build_plan(req: PlanRequest) -> PlanResponse:
+def build_plan_with_stats(req: PlanRequest) -> PlanBuild:
     old = build_gcl([(set(e.open_queues), e.duration_ns) for e in req.old_gcl])
     new = build_gcl([(set(e.open_queues), e.duration_ns) for e in req.new_gcl])
 
@@ -52,17 +68,47 @@ def build_plan(req: PlanRequest) -> PlanResponse:
         "（802.1Q 严格优先级）；调度器不会安排跨越生效时刻的帧，因此切换瞬间出口必然空闲。"
     ]
 
-    # 逐候选仿真（按时刻升序，选最早可行者）
+    candidates = sorted(set(req.candidate_times_ns))
+    stats = SimStats()
+
+    # 1) 共享前缀：最早候选时刻之前的发帧过程只演练一次，发送明细只存一份
+    t_min = candidates[0]
+    prefix = run_shared_prefix(frames, old, req.old_base_time_ns, t_min, stats)
+    notes.append(
+        f"共享前段演练至 {t_min}ns：{len(prefix.shared_sent)} 个发送区间只演练并留存一次，"
+        f"不随候选数增长；"
+        + (
+            f"在 {prefix.snapshot.now}ns 因 {prefix.reason} 分叉，各方案从同一快照续演。"
+            if prefix.diverged
+            else "全部帧在最早候选时刻前发完，无需分叉。"
+        )
+    )
+
+    # 2) 基线：沿用旧表，永不换表（从同一快照续演，含旧表队头停发的重判）
+    baseline_suffix = resume_simulation(
+        prefix.snapshot.fork(), old, req.old_base_time_ns, None, None, stats
+    )
+    baseline = assemble_result(frames, prefix, baseline_suffix)
+
+    # 3) 各候选：从同一快照按自己的新旧表续演（候选间彼此独立的快照副本）
     candidate_outs: list[CandidateOut] = []
     chosen: int | None = None
     chosen_result: SimResult | None = None
-    for t in sorted(set(req.candidate_times_ns)):
-        r = simulate(frames, old, req.old_base_time_ns, new, t)
+    candidate_results: dict[int, SimResult] = {}
+    for t in candidates:
+        suffix = resume_simulation(
+            prefix.snapshot.fork(), old, req.old_base_time_ns, new, t, stats
+        )
+        r = assemble_result(frames, prefix, suffix)
+        candidate_results[t] = r
         candidate_outs.append(
             CandidateOut(
                 time_ns=t,
                 feasible=r.feasible,
-                conflicts=[ConflictOut(type=c.type, frame_id=c.frame_id, message=c.message) for c in r.conflicts],
+                conflicts=[
+                    ConflictOut(type=c.type, frame_id=c.frame_id, message=c.message)
+                    for c in r.conflicts
+                ],
                 port_busy_ns=r.port_busy_ns,
                 last_tx_end_ns=r.last_tx_end_ns,
             )
@@ -70,8 +116,6 @@ def build_plan(req: PlanRequest) -> PlanResponse:
         if chosen is None and r.feasible:
             chosen, chosen_result = t, r
 
-    # 基线：沿用旧表，永不换表
-    baseline = simulate(frames, old, req.old_base_time_ns)
     baseline_schedule, baseline_conflicts = _to_sim_result_out(baseline)
     baseline_out = BaselineOut(
         feasible=baseline.feasible,
@@ -87,13 +131,16 @@ def build_plan(req: PlanRequest) -> PlanResponse:
         notes.append(f"已选择最早可行的生效时刻 {chosen}ns；该时刻出口空闲，可直接切表。")
         if not baseline.feasible:
             notes.append("注意：沿用旧表本身也存在冲突，换表是必要的。")
-        return PlanResponse(
-            recommendation="switch",
-            chosen_effective_time_ns=chosen,
-            schedule=schedule,
-            candidates=candidate_outs,
-            baseline_old_table=baseline_out,
-            notes=notes,
+        return PlanBuild(
+            PlanResponse(
+                recommendation="switch",
+                chosen_effective_time_ns=chosen,
+                schedule=schedule,
+                candidates=candidate_outs,
+                baseline_old_table=baseline_out,
+                notes=notes,
+            ),
+            stats,
         )
 
     notes.append("所有候选生效时刻均不可行，建议沿用旧表；冲突明细见各候选的 conflicts。")
@@ -102,11 +149,18 @@ def build_plan(req: PlanRequest) -> PlanResponse:
     else:
         notes.append("警告：沿用旧表同样存在冲突（见 baseline_old_table.conflicts），"
                      "需调整门控表或帧计划后重新演练。")
-    return PlanResponse(
-        recommendation="keep_old_table",
-        chosen_effective_time_ns=None,
-        schedule=[],
-        candidates=candidate_outs,
-        baseline_old_table=baseline_out,
-        notes=notes,
+    return PlanBuild(
+        PlanResponse(
+            recommendation="keep_old_table",
+            chosen_effective_time_ns=None,
+            schedule=[],
+            candidates=candidate_outs,
+            baseline_old_table=baseline_out,
+            notes=notes,
+        ),
+        stats,
     )
+
+
+def build_plan(req: PlanRequest) -> PlanResponse:
+    return build_plan_with_stats(req).response
