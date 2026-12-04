@@ -1,0 +1,25 @@
+# 802.1Qbv 单出口换表演练服务
+# 启动:   docker compose up --build
+# 打开:   http://localhost:8000/docs
+# 自测:   docker compose --profile test run --rm tests
+services:
+  web:
+    build:
+      context: .
+      target: runtime
+    image: qbv-switchover-planner:latest
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  tests:
+    build:
+      context: .
+      target: test
+    profiles: ["test"]
